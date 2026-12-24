@@ -4,14 +4,21 @@
 // 「所选供应商池」中的下一个模型重试。池 = 用户选定的一个或多个供应商下的
 // 全部模型（来自官方 modelCatalog，按供应商顺序 + 目录顺序展开）。
 //
-// 【机制】（均经 asar 源码核对）
+// 【机制】（均经 asar 源码核对；DSH 0.2.2 起 agent/request 不允许改路由）
 //   · 官方重试插件 dsh-llm-retry 监听 `agent/request-error` 瀑布流：同供应商
 //     重试次数用尽（或失败码不在其策略内）时返回 undefined，控制权落到下游
 //     监听器 —— 本插件在下游接住，返回 { kind: "retry" } 让 agent-loop 重跑
-//     prepareRequest → 重新走 `agent/request` 瀑布。
-//   · `agent/request` 瀑布流里对 resolved 配置改写 provider/model（与
-//     dsh-session-conductor 成员模型切换同款、已验证可行的模式）。重试时
-//     pending 目标生效；非 sticky 模式下新回合自动回到默认模型。
+//     prepareRequest（同一个 step 内）。
+//   · DSH >=0.2.2 的 agent-loop.prepareRequest 会核对 `agent/request` 提案的
+//     provider/model 必须与本步已固定的 selection 一致，否则抛
+//     “…proposed … after step preparation fixed …; use agent.model.select()
+//     before step preparation” 直接判整轮失败。因此这里**不再改写 agent/request**：
+//       1) `agent/pre-step` 瀑布流收到本步固定的 selection 对象引用并保存；
+//       2) 失败时把该对象改写为候选模型（与 prepareRequest 读的是同一个对象，
+//          核对自然通过），并调用 `agent.model.select(candidate)` 让后续步骤
+//          与后续回合沿用新模型；
+//       3) 非 sticky 时在 `agent/turn-stopping`（回合正常收尾）若原模型已不在
+//          熔断冷却中，再把选择切回原模型；原模型仍冷却则继续用候选。
 //   · 失败分类只认 failure.code（机器可路由），绝不解析报错文本。
 //
 // 【为什么不写会话事件】Session 拒绝未知 type 的非 ignorable 事件；故障转移
@@ -46,7 +53,7 @@ try {
     enabled: Schema.boolean().default(true).description("总开关"),
     providers: Schema.array(Schema.string()).default([]).description("默认供应商池（按顺序）；空 = 运行时用 model_failover 工具设置"),
     retryableCodes: Schema.array(Schema.string()).default([...DEFAULT_RETRYABLE_CODES]).description("触发转移的失败码（Harness 机器可路由 code）"),
-    sticky: Schema.boolean().default(false).description("转移后粘在该会话（直到该模型再失败推进或 clear）"),
+    sticky: Schema.boolean().default(false).description("转移后保持新模型；false = 回合结束后若原模型已恢复则切回"),
     maxFailoverAttempts: Schema.number().default(0).description("单次故障最多转移几个候选（0 = 整个池子）"),
   }).description("模型故障自动转移");
 } catch {
@@ -57,7 +64,7 @@ try {
 // 状态文件：<DSH_HOME>/model-failover/state.json
 //   providers        运行时供应商池（model_failover set 写入，优先于 config）
 //   disabled         运行时总闸（model_failover disable）
-//   stickyOverrides  sessionId → {provider, model}（sticky 模式的持久粘滞）
+//   stickyOverrides  （旧版遗留字段，仅保留兼容；新版切模型走官方 agent.model.select）
 //   lastCatalog      {providerId → modelId[]}（modelCatalog 快照，重启兜底）
 //   events           最近 20 条转移事件（status 查看）
 // ---------------------------------------------------------------------------
@@ -279,7 +286,7 @@ export function pickHealthyRoute(pool, tried, state, cfg, now) {
 // ---------------------------------------------------------------------------
 /**
  * @param {object} ctx 插件上下文
- * @param {{enabled?: boolean, providers?: string[], retryableCodes?: string[], sticky?: boolean, maxFailoverAttempts?: number}} config
+ * @param {{enabled?: boolean, providers?: string[], retryableCodes?: string[], sticky?: boolean, maxFailoverAttempts?: number, failureThreshold?: number, burstWindowMs?: number, circuitCooldownMs?: number, providerThreshold?: number}} config
  * @param {{defineTool?: Function}} internals 测试缝（同官方 dsh-llm-retry 的 internals 模式）：
  *   工作区自测环境没有 @deepseek-ai/dsh-tools，从这里注入假 defineTool 以驱动真实接线。
  */
@@ -304,8 +311,6 @@ export async function apply(ctx, config = {}, internals = {}) {
       ? Math.floor(config.circuitCooldownMs) : 60000,
     providerThreshold: Number.isFinite(config?.providerThreshold) && config.providerThreshold > 0
       ? Math.floor(config.providerThreshold) : 2,
-    // 主动绕行：请求命中已熔断路由时直接改道到池中第一个健康模型（不必再失败一次）
-    preemptiveSwitch: config?.preemptiveSwitch !== false,
   };
   const log = (msg) => {
     try {
@@ -313,63 +318,45 @@ export async function apply(ctx, config = {}, internals = {}) {
     } catch { /* 日志失败不影响主流程 */ }
   };
 
-  // 内存态：pending（一次故障转移的待生效目标）+ lastRoute（失败模型回溯用）
-  //   pending: sessionId → { turn, step, target, tried:Set<"p/m">, switchCount, at }
-  //   lastRoute: sessionId → { provider, model, turn, step }（agent/request 落笔）
+  // 内存态：
+  //   stepSelections: sessionId → { turn, step, selection }（agent/pre-step 拿到的本步 selection 对象引用）
+  //   pendingBySession: sessionId → { turn, step, target, tried:Set<"p/m">, switchCount, at }（同一步内已试候选）
+  //   lastRouteBySession: sessionId → { provider, model, turn, step }（agent/request 落笔的最终出站路由）
+  //   switchOrigin / switchedTo: 非 sticky 模式下回合收尾时把选择切回原模型
+  const stepSelections = new Map();
   const pendingBySession = new Map();
   const lastRouteBySession = new Map();
+  const switchOrigin = new Map();
+  const switchedTo = new Map();
 
-  // agent/request 瀑布流：在有待生效目标 / sticky 粘滞时改写请求，并记录**最终出站路由**
-  // （失败时回溯「哪个模型挂了」——注意必须记录改写后的值，下游默认值不是实际发出的模型）。
+  // agent/pre-step 瀑布流：本步 selection 已固定，官方把**同一个对象**作为 modelSelection 传出。
+  // 保存引用，供 agent/request-error 时把它改写成候选模型（prepareRequest 会用该对象生成
+  // 请求配置并核对路由；改写对象本身即可通过 DSH 0.2.2+ 的 “after step preparation fixed” 校验）。
+  ctx.on("agent/pre-step", (payload, next) => {
+    try {
+      const sessionId = payload?.agent?.session?.id;
+      const selection = payload?.modelSelection;
+      if (sessionId && selection && typeof selection === "object") {
+        stepSelections.set(sessionId, { turn: payload.turn, step: payload.step, selection, at: Date.now() });
+      }
+    } catch { /* 记录失败不影响步骤 */ }
+    return next();
+  }, { prepend: true });
+
+  // agent/request 瀑布流：**不改写路由**（DSH 0.2.2+ 会核对提案必须等于本步已固定的 selection，
+  // 改写会让整轮以 “proposed ... after step preparation fixed ...” 失败），只记录最终出站路由，
+  // 供失败时回溯「哪个模型挂了」。
   ctx.on("agent/request", async ({ agent, turn, step }, next) => {
     const resolved = await next();
     try {
       const sessionId = agent?.session?.id;
-      if (!sessionId || !resolved) return resolved;
-      const state = readState();
-      let outbound = resolved;
-      if (cfg.enabled && !state.disabled) {
-        // pending 优先（一次故障转移中的重试），其次 sticky 粘滞
-        const cur = pendingBySession.get(sessionId);
-        if (cur && (cur.turn === undefined || cur.turn === turn) && (cur.step === undefined || cur.step === step)) {
-          outbound = applyRoute(resolved, cur.target);
-        } else if (cfg.sticky) {
-          const stickyTarget = state.stickyOverrides?.[sessionId];
-          if (stickyTarget?.provider && stickyTarget?.model) outbound = applyRoute(resolved, stickyTarget);
-        }
-        // 主动绕行：出站路由已熔断 → 直接改道池中第一个健康模型（不必再失败一次）
-        if (cfg.preemptiveSwitch) {
-          const now = Date.now();
-          pruneExpiredCircuits(state, now);
-          const providerIds = (Array.isArray(state.providers) && state.providers.length > 0)
-            ? state.providers
-            : cfg.providers;
-          if (providerIds.length > 0) {
-            const groups = await loadCatalog(ctx);
-            const pool = groups ? buildPool(groups, providerIds) : [];
-            const key = circuitKey(outbound.provider, outbound.model);
-            if (pool.length > 0 && isCircuitOpen(state.circuits?.[key], now)) {
-              const healthy = pickHealthyRoute(pool, new Set([key]), state, cfg, now);
-              if (healthy && !isCircuitOpen(state.circuits?.[circuitKey(healthy.provider, healthy.model)], now)) {
-                recordEvent(ctx, {
-                  sessionId, from: key, to: circuitKey(healthy.provider, healthy.model),
-                  code: "PREEMPTIVE", outcome: "preemptive",
-                });
-                log(`主动绕行：${key} 处于熔断冷却，改道 ${circuitKey(healthy.provider, healthy.model)}`);
-                outbound = applyRoute(outbound, healthy);
-              }
-            }
-          }
-        }
+      if (sessionId && resolved) {
+        lastRouteBySession.set(sessionId, {
+          provider: resolved.provider, model: resolved.model, turn, step, at: Date.now(),
+        });
       }
-      lastRouteBySession.set(sessionId, {
-        provider: outbound.provider, model: outbound.model,
-        turn, step, at: Date.now(),
-      });
-      return outbound;
-    } catch {
-      return resolved; // 任何异常都不影响正常请求
-    }
+    } catch { /* 记录失败不影响请求 */ }
+    return resolved;
   });
 
   // agent/request-error 瀑布流：官方 llm-retry（上游）同供应商重试耗尽后落到这里。
@@ -424,35 +411,103 @@ export async function apply(ctx, config = {}, internals = {}) {
         recordEvent(ctx, { sessionId, from: `${provider}/${modelForCircuit}`, to: null, code: failure.code, outcome: "circuit-open" });
         log(`熔断：${provider}/${modelForCircuit} 失败 ${failureRec.failures} 次，冷却 ${cfg.circuitCooldownMs}ms`);
       }
+      // 路由未知时不猜候选（可能把同一个坏模型再试一遍）
+      if (failedModel === undefined) {
+        recordEvent(ctx, { sessionId, from: `${provider}/*`, to: null, code: failure.code, outcome: "unknown-route" });
+        log(`无法回溯失败模型（${provider}/${failure.code}），跳过故障转移`);
+        return downstream;
+      }
       const cur = pendingBySession.get(sessionId);
       const sameSeries = cur && cur.turn === turn && cur.step === step;
       const tried = sameSeries ? cur.tried : new Set();
-      tried.add(`${provider}/${failedModel ?? "*"}`);
+      tried.add(circuitKey(provider, failedModel));
       const switchCount = sameSeries ? cur.switchCount : 0;
       const cap = cfg.maxFailoverAttempts > 0 ? cfg.maxFailoverAttempts : pool.length;
       if (switchCount >= cap) return downstream;
       const candidate = pickHealthyRoute(pool, tried, state, cfg, now);
       if (!candidate) {
         pendingBySession.delete(sessionId);
-        recordEvent(ctx, { sessionId, from: `${provider}/${failedModel ?? "?"}`, to: null, code: failure.code, outcome: "pool-exhausted" });
-        log(`池已试尽（${provider}/${failedModel ?? "?"} 失败：${failure.code}），交还原错误`);
+        recordEvent(ctx, { sessionId, from: `${provider}/${failedModel}`, to: null, code: failure.code, outcome: "pool-exhausted" });
+        log(`池已试尽（${provider}/${failedModel} 失败：${failure.code}），交还原错误`);
         return downstream;
+      }
+      // 步骤内换模型：必须用本步固定的 selection 对象（prepareRequest 读的就是它）。
+      // 没有快照 / 已被冻结时绝不返回 retry —— 否则 prepareRequest 会以 “after step preparation
+      // fixed” 判整轮失败；这里直接交还原错误，让用户看到真实失败原因。
+      const stepRef = stepSelections.get(sessionId);
+      const selection = stepRef && stepRef.turn === turn && stepRef.step === step ? stepRef.selection : null;
+      if (!selection || typeof selection !== "object" || Object.isFrozen(selection)) {
+        recordEvent(ctx, { sessionId, from: `${provider}/${failedModel}`, to: `${candidate.provider}/${candidate.model}`, code: failure.code, outcome: "no-selection" });
+        log("本步 selection 不可改写（缺少 pre-step 快照或已冻结），交还原错误");
+        return downstream;
+      }
+      // 非 sticky：记录原始模型，回合正常收尾且原模型不再熔断时切回
+      if (!cfg.sticky) {
+        if (!switchOrigin.has(sessionId)) {
+          const origin = { provider: selection.provider, model: selection.model };
+          if (selection.reasoningEffort !== undefined) origin.reasoningEffort = selection.reasoningEffort;
+          switchOrigin.set(sessionId, origin);
+        }
+        switchedTo.set(sessionId, { provider: candidate.provider, model: candidate.model });
+      }
+      try {
+        selection.provider = candidate.provider;
+        selection.model = candidate.model;
+        if ("reasoningEffort" in selection) delete selection.reasoningEffort;
+      } catch (error) {
+        log(`改写本步 selection 失败（交还原错误）: ${String(error?.message ?? error)}`);
+        return downstream;
+      }
+      // 后续步骤/回合也沿用新模型（官方 AgentModel.select：从下一个尚未开始准备的步骤生效）
+      try {
+        if (typeof agent.model?.select === "function") {
+          agent.model.select({ provider: candidate.provider, model: candidate.model });
+        }
+      } catch (error) {
+        log(`agent.model.select 失败（后续步骤可能回落原模型）: ${String(error?.message ?? error)}`);
       }
       pendingBySession.set(sessionId, {
         turn, step, target: candidate, tried, switchCount: switchCount + 1, at: Date.now(),
       });
-      if (cfg.sticky) {
-        const nextState = readState();
-        nextState.stickyOverrides = { ...(nextState.stickyOverrides ?? {}), [sessionId]: candidate };
-        writeState(nextState);
-        invalidateStateCache();
-      }
-      recordEvent(ctx, { sessionId, from: `${provider}/${failedModel ?? "?"}`, to: `${candidate.provider}/${candidate.model}`, code: failure.code, outcome: "failover" });
-      log(`故障转移：${provider}/${failedModel ?? "?"} 失败（${failure.code}）→ 重试用 ${candidate.provider}/${candidate.model}`);
+      recordEvent(ctx, { sessionId, from: `${provider}/${failedModel}`, to: `${candidate.provider}/${candidate.model}`, code: failure.code, outcome: "failover" });
+      log(`故障转移：${provider}/${failedModel} 失败（${failure.code}）→ 重试用 ${candidate.provider}/${candidate.model}`);
       return { kind: "retry" };
     } catch (error) {
       log(`故障转移处理异常（不干预本次）: ${String(error?.message ?? error)}`);
       return downstream;
+    }
+  });
+
+  // 非 sticky：回合正常收尾前，若原模型已离开熔断冷却，把会话选择切回原模型
+  // （原模型仍在冷却中则继续用故障转移选到的模型；用户或其它插件已改选则不动）。
+  ctx.on("agent/turn-stopping", ({ agent } = {}) => {
+    try {
+      if (cfg.sticky) return;
+      const sessionId = agent?.session?.id;
+      if (!sessionId) return;
+      const origin = switchOrigin.get(sessionId);
+      const switched = switchedTo.get(sessionId);
+      if (!origin || !switched) return;
+      const cur = typeof agent.model?.current === "function" ? agent.model.current() : undefined;
+      if (!cur || cur.provider !== switched.provider || cur.model !== switched.model) {
+        switchOrigin.delete(sessionId);
+        switchedTo.delete(sessionId);
+        return;
+      }
+      const now = Date.now();
+      const state = readState();
+      pruneExpiredCircuits(state, now);
+      if (isCircuitOpen(state.circuits?.[circuitKey(origin.provider, origin.model)], now)) return;
+      if (typeof agent.model?.select !== "function") return;
+      const target = { provider: origin.provider, model: origin.model };
+      if (origin.reasoningEffort !== undefined) target.reasoningEffort = origin.reasoningEffort;
+      agent.model.select(target);
+      switchOrigin.delete(sessionId);
+      switchedTo.delete(sessionId);
+      recordEvent(ctx, { sessionId, from: `${switched.provider}/${switched.model}`, to: `${origin.provider}/${origin.model}`, code: "RESTORE", outcome: "restore" });
+      log(`原模型已恢复：回合结束切回 ${origin.provider}/${origin.model}`);
+    } catch (error) {
+      log(`回合收尾切回原模型异常（忽略）: ${String(error?.message ?? error)}`);
     }
   });
 
@@ -490,12 +545,18 @@ export async function apply(ctx, config = {}, internals = {}) {
     })();
   });
 
-  // 防泄漏：pending/lastRoute 超过 512 个会话时清理 1 小时前的旧条目
+  // 防泄漏：内存态 Map 超过 512 个会话时清理 1 小时前的旧条目
   ctx.on?.("turn/end", () => {
-    if (pendingBySession.size <= 512 && lastRouteBySession.size <= 512) return;
     const cutoff = Date.now() - 60 * 60 * 1000;
-    for (const [k, v] of pendingBySession) if ((v.at ?? 0) < cutoff) pendingBySession.delete(k);
-    for (const [k, v] of lastRouteBySession) if ((v.at ?? 0) < cutoff) lastRouteBySession.delete(k);
+    if (stepSelections.size > 512) {
+      for (const [k, v] of stepSelections) if ((v.at ?? 0) < cutoff) stepSelections.delete(k);
+    }
+    if (pendingBySession.size > 512) {
+      for (const [k, v] of pendingBySession) if ((v.at ?? 0) < cutoff) pendingBySession.delete(k);
+    }
+    if (lastRouteBySession.size > 512) {
+      for (const [k, v] of lastRouteBySession) if ((v.at ?? 0) < cutoff) lastRouteBySession.delete(k);
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -535,7 +596,6 @@ export async function apply(ctx, config = {}, internals = {}) {
             const poolDesc = providerIds.length === 0
               ? "未配置（故障转移不生效）"
               : `${providerIds.join(" → ")}（${pool.length} 个候选模型${groups ? "" : "，目录不可用仅剩快照"}）`;
-            const stickyCount = Object.keys(state.stickyOverrides ?? {}).length;
             const now = Date.now();
             pruneExpiredCircuits(state, now);
             const openCircuits = Object.entries(state.circuits ?? {}).filter(([, v]) => isCircuitOpen(v, now));
@@ -552,7 +612,7 @@ export async function apply(ctx, config = {}, internals = {}) {
               `状态：${state.disabled ? "⛔ 运行时已停用" : cfg.enabled ? "✅ 启用" : "⛔ 配置停用"}`,
               `池：${poolDesc}`,
               `触发码：${cfg.retryableCodes.join(", ")}`,
-              `粘滞模式：${cfg.sticky ? `开（${stickyCount} 个会话有粘滞目标）` : "关（仅当次故障内转移）"}`,
+              `粘滞模式：${cfg.sticky ? "开（切换后保持新模型）" : "关（回合结束后原模型恢复则切回；仍熔断则保持新模型）"}`,
               `单次故障转移上限：${cfg.maxFailoverAttempts > 0 ? cfg.maxFailoverAttempts : "整个池子"}`,
               `熔断策略：失败 ${cfg.failureThreshold} 次/${Math.round(cfg.burstWindowMs / 1000)}s 内 → 冷却 ${Math.round(cfg.circuitCooldownMs / 1000)}s；同供应商 ${cfg.providerThreshold} 个模型熔断 → 整家冷却`,
               circuitDesc,
@@ -645,7 +705,6 @@ export async function apply(ctx, config = {}, internals = {}) {
         burstWindowMs: cfg.burstWindowMs,
         circuitCooldownMs: cfg.circuitCooldownMs,
         providerThreshold: cfg.providerThreshold,
-        preemptiveSwitch: cfg.preemptiveSwitch,
       },
       events: (state.events ?? []).slice(-5),
     };

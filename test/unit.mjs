@@ -1,7 +1,7 @@
 // dsh-model-failover 单元测试（工作区自测：无宿主依赖，伪 ctx 驱动真实 apply 接线）
-// 覆盖：buildPool / isRetryable / applyRoute 纯逻辑 + agent/request-error → agent/request 全链路
-import { test } from "node:test";
-import { test as _t, beforeEach } from "node:test";
+// 覆盖：buildPool / isRetryable / applyRoute 纯逻辑 + agent/pre-step → agent/request-error
+// → 步骤内 selection 改写 → agent/request 全链路（含 DSH 0.2.2 路由核对守卫的模拟）
+import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +15,7 @@ beforeEach(() => {
 });
 
 const mod = await import("../index.js");
-const { buildPool, isRetryable, applyRoute, _internals } = mod;
+const { buildPool, isRetryable, applyRoute } = mod;
 
 // ---------------------------------------------------------------------------
 // 纯逻辑
@@ -67,7 +67,7 @@ test("isRetryable: 只认机器可路由 code", () => {
   assert.equal(isRetryable("WHATEVER", ["WHATEVER"]), true); // 自定义码集
 });
 
-test("applyRoute: 改写 provider/model 并丢 reasoningEffort", () => {
+test("applyRoute: 改写 provider/model 并丢 reasoningEffort（导出兼容工具）", () => {
   const resolved = { provider: "wb", model: "cn:a", reasoningEffort: "high", tools: [1] };
   const out = applyRoute(resolved, { provider: "agnes", model: "agnes-1" });
   assert.deepEqual(out, { provider: "agnes", model: "agnes-1", tools: [1] });
@@ -76,8 +76,34 @@ test("applyRoute: 改写 provider/model 并丢 reasoningEffort", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 接线级测试：伪 ctx 驱动真实 apply，走 agent/request-error → agent/request 全链路
+// 接线级测试：伪 ctx 驱动真实 apply，模拟 agent-loop 的
+//   preStep（固定本步 selection）→ prepareRequest（agent/request 提案必须等于 selection）
+//   → 请求失败 → agent/request-error（可返回 retry 重跑同一步）
 // ---------------------------------------------------------------------------
+function fakeAgent(id, initial) {
+  const state = { current: initial ? { ...initial } : null, selected: [] };
+  return {
+    session: { id },
+    model: {
+      current() { return state.current ? { ...state.current } : undefined; },
+      select(sel) {
+        state.current = {
+          provider: sel.provider,
+          model: sel.model,
+          ...(sel.reasoningEffort === undefined ? {} : { reasoningEffort: sel.reasoningEffort }),
+        };
+        state.selected.push({ ...state.current });
+      },
+    },
+    _state: state,
+  };
+}
+function freshAgent(initial) {
+  sessionCounter += 1;
+  return fakeAgent(`sess-${sessionCounter}`, initial);
+}
+let sessionCounter = 0;
+
 function fakeCtx({ catalog } = {}) {
   const hooks = new Map();
   const tools = { registered: [], register(t) { this.registered.push(t); } };
@@ -98,75 +124,86 @@ function fakeCtx({ catalog } = {}) {
   return { ctx, internals: { defineTool: fakeDefineTool } };
 }
 
-/** 模拟 agent-loop 的 step 循环：prepareRequest（走 agent/request 瀑布）→ 失败 → request-error。 */
-async function runStep(ctx, { session, failModels, failCode = "RATE_LIMIT", initialRoute, turn = 1, step = 1 }) {
-  const requestErrorHook = ctx._hooks.get("agent/request-error");
-  const agentRequestHook = ctx._hooks.get("agent/request");
-  let currentRoute = { ...initialRoute };
+/**
+ * 模拟 agent-loop.step：先 agent/pre-step 把本步 selection 对象固定交给瀑布流，
+ * 再循环 prepareRequest（agent/request 提案，必须等于 selection，否则照真实 loop 抛错）
+ * → 成功结束 / 失败进 agent/request-error（retry 则用同一个 selection 对象重跑）。
+ */
+async function runStep(ctx, { agent, failModels, failCode = "RATE_LIMIT", turn = 1, step = 1, maxAttempts = 12 }) {
+  const selection = agent.model.current();
+  assert.ok(selection, "步骤开始前应已有模型选择");
+  // preStep：selection = model.current()；agent/pre-step 瀑布拿到同一个对象
+  await ctx._hooks.get("agent/pre-step")(
+    { agent, turn, step, messages: [], signal: undefined, modelSelection: selection },
+    async () => ({ kind: "enter", messages: [] }),
+  );
   const attempts = [];
-  for (let i = 0; i < 12; i++) {
-    attempts.push({ ...currentRoute });
-    // agent/request：解析 + 记录路由（真实插件在此改写）
-    let resolved = await agentRequestHook({ agent: session.agent, turn, step }, async () => ({ ...currentRoute }));
-    // 官方 installModelSelection 也在同一瀑布里（这里简化为直接透传）
-    if (resolved !== currentRoute) currentRoute = { ...resolved };
-    attempts[attempts.length - 1] = { ...currentRoute };
-    const failed = failModels.includes(`${currentRoute.provider}/${currentRoute.model}`);
-    if (!failed) return { ok: true, attempts, finalRoute: currentRoute };
-    // 请求失败 → agent/request-error 瀑布（下游 = 官方 retry 无策略 → undefined）
-    const action = await requestErrorHook(
-      { agent: session.agent, provider: currentRoute.provider, failure: { message: "x", code: failCode }, turn, step, signal: undefined },
+  for (let i = 0; i < maxAttempts; i++) {
+    // prepareRequest：seed 由 selection 当前值克隆；agent/request 瀑布提案
+    const seed = {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+    };
+    const proposed = await ctx._hooks.get("agent/request")({ agent, turn, step, signal: undefined }, async () => seed);
+    // 真实 DSH agent-loop.prepareRequest 的路由核对
+    if (proposed.provider !== selection.provider || proposed.model !== selection.model) {
+      throw new Error(`agent "${agent.session.id}": agent/request proposed "${proposed.provider}/${proposed.model}" after step preparation fixed "${selection.provider}/${selection.model}"; use agent.model.select() before step preparation`);
+    }
+    attempts.push({ provider: proposed.provider, model: proposed.model });
+    if (!failModels.includes(`${proposed.provider}/${proposed.model}`)) {
+      return { ok: true, attempts, finalRoute: { provider: proposed.provider, model: proposed.model } };
+    }
+    // 请求失败 → agent/request-error 瀑布（下游无官方 retry 策略 → undefined）
+    const action = await ctx._hooks.get("agent/request-error")(
+      {
+        agent, turn, step, provider: proposed.provider,
+        failure: { message: "boom", code: failCode },
+        retryPolicy: undefined, signal: undefined,
+      },
       async () => undefined,
     );
-    if (action?.kind !== "retry") return { ok: false, attempts, finalRoute: currentRoute };
+    if (action?.kind !== "retry") {
+      return { ok: false, attempts, finalRoute: { provider: selection.provider, model: selection.model } };
+    }
+    // retry：同一个 selection 对象（若被插件改写，下一轮 seed 用新值）
   }
-  return { ok: false, attempts, finalRoute: currentRoute };
+  return { ok: false, attempts, finalRoute: { provider: selection.provider, model: selection.model } };
 }
 
-const SESSION = { agent: { session: { id: "sess-1" } } };
-let sessionCounter = 0;
-function freshSession() {
-  return { agent: { session: { id: `sess-${++sessionCounter}` } } };
+async function turnStopping(ctx, agent, turn = 1) {
+  const hook = ctx._hooks.get("agent/turn-stopping");
+  if (hook) await hook({ agent, turn, signal: undefined });
 }
 
 test("接线: 单供应商池尽后交还原错误（池=2 个模型全挂 → 不再重复尝试）", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb"] }, internals);
-  const r = await runStep(ctx, {
-    session,
-    initialRoute: { provider: "wb", model: "cn:a" },
-    failModels: ["wb/cn:a", "wb/cn:b"],
-  });
-  assert.equal(r.ok, false); // 池只有 2 个，全挂 → 交还原错误（不算成功）
-  assert.equal(r.attempts.length, 2); // a → b，然后不再有第 3 个候选
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a", "wb/cn:b"] });
+  assert.equal(r.ok, false);
+  assert.equal(r.attempts.length, 2);
 });
 
-test("接线: 单供应商失败 → 池内轮询直到成功", async () => {
+test("接线: 单供应商失败 → 池内轮询直到成功（并 select 新模型）", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb"] }, internals);
-  const r = await runStep(ctx, {
-    session,
-    initialRoute: { provider: "wb", model: "cn:a" },
-    failModels: ["wb/cn:a"], // 只有 a 挂，b 成功
-  });
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
   assert.equal(r.ok, true);
   assert.deepEqual(r.attempts, [
     { provider: "wb", model: "cn:a" },
     { provider: "wb", model: "cn:b" },
   ]);
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:b" });
 });
 
 test("接线: AUTH(401/403) 触发跨供应商故障转移", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb", "agnes"] }, internals);
   const r = await runStep(ctx, {
-    session,
-    initialRoute: { provider: "wb", model: "cn:a" },
-    failModels: ["wb/cn:a"],
-    failCode: "AUTH",
+    agent, failModels: ["wb/cn:a"], failCode: "AUTH",
   });
   assert.equal(r.ok, true);
   assert.deepEqual(r.attempts, [
@@ -177,11 +214,10 @@ test("接线: AUTH(401/403) 触发跨供应商故障转移", async () => {
 
 test("接线: 多供应商跨池转移", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb", "agnes"] }, internals);
   const r = await runStep(ctx, {
-    session,
-    initialRoute: { provider: "wb", model: "cn:a" },
+    agent,
     failModels: ["wb/cn:a", "wb/cn:b", "agnes/agnes-1"],
   });
   assert.equal(r.ok, true);
@@ -195,12 +231,11 @@ test("接线: 多供应商跨池转移", async () => {
 
 test("接线: 池尽交还原错误（重复失败同一池）", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb"] }, internals);
   const r = await runStep(ctx, {
-    session,
-    initialRoute: { provider: "wb", model: "cn:a" },
-    failModels: ["wb/cn:a", "wb/cn:b", "wb/cn:a"], // 全挂（第3次不会再转移到同一集合外）
+    agent,
+    failModels: ["wb/cn:a", "wb/cn:b", "wb/cn:a"],
   });
   assert.equal(r.ok, false);
   assert.equal(r.attempts.length, 2);
@@ -209,9 +244,10 @@ test("接线: 池尽交还原错误（重复失败同一池）", async () => {
 test("接线: 不可重试 code 不干预", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
   await mod.apply(ctx, { providers: ["wb", "agnes"] }, internals);
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   const requestErrorHook = ctx._hooks.get("agent/request-error");
   const action = await requestErrorHook(
-    { agent: SESSION.agent, provider: "wb", failure: { message: "x", code: "INVALID_CREDENTIAL" }, turn: 1, step: 1 },
+    { agent, provider: "wb", failure: { message: "x", code: "INVALID_CREDENTIAL" }, turn: 1, step: 1 },
     async () => undefined,
   );
   assert.equal(action, undefined);
@@ -220,9 +256,56 @@ test("接线: 不可重试 code 不干预", async () => {
 test("接线: 未配池不干预", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
   await mod.apply(ctx, {}, internals);
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   const requestErrorHook = ctx._hooks.get("agent/request-error");
   const action = await requestErrorHook(
-    { agent: SESSION.agent, provider: "wb", failure: { message: "x", code: "RATE_LIMIT" }, turn: 1, step: 1 },
+    { agent, provider: "wb", failure: { message: "x", code: "RATE_LIMIT" }, turn: 1, step: 1 },
+    async () => undefined,
+  );
+  assert.equal(action, undefined);
+});
+
+test("接线: agent/request 不再改写路由（DSH 0.2.2 守卫；熔断中的路由也不在请求瀑布里改）", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 1, circuitCooldownMs: 60000 }, internals);
+  // 预置 wb/cn:a 熔断冷却
+  const dir = path.join(process.env.DSH_HOME, "model-failover");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
+    providers: ["wb", "agnes"],
+    circuits: { "wb/cn:a": { failures: 1, firstAt: Date.now(), lastAt: Date.now(), until: Date.now() + 60000, code: "RATE_LIMIT" } },
+  }));
+  mod.resetStateCacheForTest();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  const resolved = await ctx._hooks.get("agent/request")(
+    { agent, turn: 1, step: 1 },
+    async () => ({ provider: "wb", model: "cn:a" }),
+  );
+  assert.deepEqual(resolved, { provider: "wb", model: "cn:a" });
+});
+
+test("接线: 缺少 pre-step 快照时返回原错误、不返回 retry（避免守卫把整轮判失败）", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  await mod.apply(ctx, { providers: ["wb"] }, internals);
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  const action = await ctx._hooks.get("agent/request-error")(
+    { agent, provider: "wb", failure: { message: "x", code: "RATE_LIMIT" }, turn: 1, step: 1 },
+    async () => undefined,
+  );
+  assert.equal(action, undefined);
+});
+
+test("接线: 本步 selection 被冻结时交还原错误（不改写、不 retry）", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  await mod.apply(ctx, { providers: ["wb"] }, internals);
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  const frozen = Object.freeze({ provider: "wb", model: "cn:a" });
+  await ctx._hooks.get("agent/pre-step")(
+    { agent, turn: 1, step: 1, modelSelection: frozen },
+    async () => ({ kind: "enter", messages: [] }),
+  );
+  const action = await ctx._hooks.get("agent/request-error")(
+    { agent, turn: 1, step: 1, provider: "wb", failure: { message: "x", code: "RATE_LIMIT" } },
     async () => undefined,
   );
   assert.equal(action, undefined);
@@ -246,15 +329,11 @@ test("接线: model_failover 工具 set/status/clear", async () => {
 
 test("接线: 运行时 set 的池立即生效", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, {}, internals);
   const tool = ctx._tools.registered.find((t) => t.name === "model_failover");
   await tool.execute({ action: "set", providers: ["agnes"] });
-  const r = await runStep(ctx, {
-    session,
-    initialRoute: { provider: "wb", model: "cn:a" }, // 不在池里，但失败仍转移
-    failModels: ["wb/cn:a"],
-  });
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
   assert.equal(r.ok, true);
   assert.deepEqual(r.attempts, [
     { provider: "wb", model: "cn:a" },
@@ -262,16 +341,55 @@ test("接线: 运行时 set 的池立即生效", async () => {
   ]);
 });
 
-test("接线: sticky=false 时重试成功后新回合回落默认模型", async () => {
+test("接线: sticky=false 时回合收尾（原模型已恢复）切回原模型", async () => {
   const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
-  const session = freshSession();
-  await mod.apply(ctx, { providers: ["wb", "agnes"] }, internals);
-  const r = await runStep(ctx, { session, initialRoute: { provider: "wb", model: "cn:a" }, failModels: ["wb/cn:a"], turn: 7, step: 2 });
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 5 }, internals);
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"], turn: 7, step: 2 });
   assert.equal(r.ok, true);
-  // 新回合（不同 turn/step）→ pending 不命中 → 回落
-  const agentRequestHook = ctx._hooks.get("agent/request");
-  const resolved = await agentRequestHook({ agent: session.agent, turn: 8, step: 1 }, async () => ({ provider: "wb", model: "cn:a" }));
-  assert.deepEqual(resolved, { provider: "wb", model: "cn:a" });
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:b" }, "失败转移后本回合内用新模型");
+  await turnStopping(ctx, agent, 7);
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:a" }, "回合结束后原模型已恢复 → 切回");
+});
+
+test("接线: sticky=true 时回合结束后保持新模型", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  await mod.apply(ctx, { providers: ["wb", "agnes"], sticky: true }, internals);
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
+  assert.equal(r.ok, true);
+  await turnStopping(ctx, agent, 1);
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:b" });
+});
+
+test("接线: sticky=false 但原模型仍在熔断 → 回合结束保持候选；冷却过期后收尾切回", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 1, circuitCooldownMs: 600000 }, internals);
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:b" });
+  await turnStopping(ctx, agent, 1);
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:b" }, "原模型仍在冷却 → 不切回");
+  // 模拟冷却到期
+  const sf = path.join(process.env.DSH_HOME, "model-failover", "state.json");
+  const st = JSON.parse(fs.readFileSync(sf, "utf8"));
+  st.circuits["wb/cn:a"].until = Date.now() - 1000;
+  fs.writeFileSync(sf, JSON.stringify(st));
+  mod.resetStateCacheForTest();
+  await turnStopping(ctx, agent, 2);
+  assert.deepEqual(agent.model.current(), { provider: "wb", model: "cn:a" }, "冷却过期后收尾切回原模型");
+});
+
+test("接线: 用户已手动改选时回合收尾不覆盖", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 5 }, internals);
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
+  assert.equal(r.ok, true);
+  agent.model.select({ provider: "agnes", model: "agnes-1" }); // 用户/其它插件改选
+  await turnStopping(ctx, agent, 1);
+  assert.deepEqual(agent.model.current(), { provider: "agnes", model: "agnes-1" });
 });
 
 test("接线: 状态文件持久化（重启后快照兜底）", async () => {
@@ -286,11 +404,8 @@ test("接线: 状态文件持久化（重启后快照兜底）", async () => {
   const tool2 = ctx2._tools.registered.find((t) => t.name === "model_failover");
   const out = await tool2.execute({ action: "status" });
   assert.match(out, /wb/); // 快照里还有 wb 的模型
-  const r = await runStep(ctx2, {
-    session: freshSession(),
-    initialRoute: { provider: "wb", model: "cn:a" },
-    failModels: ["wb/cn:a"],
-  });
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  const r = await runStep(ctx2, { agent, failModels: ["wb/cn:a"] });
   assert.equal(r.ok, true);
   assert.deepEqual(r.attempts, [
     { provider: "wb", model: "cn:a" },
@@ -403,59 +518,71 @@ test("Web UI: 非 POST 拒绝（405）", async () => {
   assert.equal(status, 405);
 });
 
-
 // ---------------------------------------------------------------------------
-// 熔断器（借鉴同名项目的两级熔断）
+// 熔断器（两级：模型级 + 供应商级）
 // ---------------------------------------------------------------------------
-async function failOnce(ctx, session, provider, model, { turn = 1, step = 1, code = "RATE_LIMIT" } = {}) {
-  const reqHook = ctx._hooks.get("agent/request");
-  await reqHook({ agent: session.agent, turn, step }, async () => ({ provider, model }));
-  const errHook = ctx._hooks.get("agent/request-error");
-  return errHook({ agent: session.agent, provider, failure: { message: "boom", code }, turn, step }, async () => undefined);
-}
-
-test("熔断: 达到阈值后路由冷却且 status 可见", async () => {
+test("熔断: 达到阈值后路由冷却且 status 可见（失败转移仍成功）", async () => {
   const { ctx, internals } = fakeCtxWithWeb({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 1, circuitCooldownMs: 60000 }, internals);
-  await failOnce(ctx, session, "wb", "cn:a");
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.attempts, [
+    { provider: "wb", model: "cn:a" },
+    { provider: "wb", model: "cn:b" },
+  ]);
   const { json } = await callRoute(ctx, "/api/model-failover/status");
   assert.ok(json.circuits["wb/cn:a"], "wb/cn:a 应进入熔断");
   assert.ok(json.circuits["wb/cn:a"].until > json.now, "冷却时间应晚于现在");
 });
 
-test("主动绕行: 命中熔断路由时直接改道健康模型", async () => {
+test("熔断: 故障转移的候选跳过熔断冷却中的路由", async () => {
   const { ctx, internals } = fakeCtxWithWeb({ catalog: { groups: GROUPS } });
-  const session = freshSession();
-  await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 1, circuitCooldownMs: 60000, preemptiveSwitch: true }, internals);
-  await failOnce(ctx, session, "wb", "cn:a");
-  const reqHook = ctx._hooks.get("agent/request");
-  const resolved = await reqHook({ agent: session.agent, turn: 2, step: 1 }, async () => ({ provider: "wb", model: "cn:a" }));
-  assert.deepEqual(resolved, { provider: "wb", model: "cn:b" });
+  await mod.apply(ctx, { providers: ["wb", "agnes"], failureThreshold: 1, circuitCooldownMs: 60000 }, internals);
+  // 先让 wb/cn:b 熔断（第一步失败即开闸）
+  const a1 = freshAgent({ provider: "wb", model: "cn:b" });
+  const r1 = await runStep(ctx, { agent: a1, failModels: ["wb/cn:b"] });
+  assert.equal(r1.ok, true);
+  assert.deepEqual(r1.attempts, [
+    { provider: "wb", model: "cn:b" },
+    { provider: "wb", model: "cn:a" },
+  ]);
+  // 换一个会话从 wb/cn:a 失败 → 候选 wb/cn:b 在熔断中，跳过它选 agnes/agnes-1
+  const a2 = freshAgent({ provider: "wb", model: "cn:a" });
+  const r2 = await runStep(ctx, { agent: a2, failModels: ["wb/cn:a"] });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(r2.attempts, [
+    { provider: "wb", model: "cn:a" },
+    { provider: "agnes", model: "agnes-1" },
+  ]);
 });
 
-test("冷却过期后恢复使用原路由", async () => {
+test("熔断: 冷却过期的记录不再阻塞候选选择", async () => {
   const { ctx, internals } = fakeCtxWithWeb({ catalog: { groups: GROUPS } });
-  const session = freshSession();
-  await mod.apply(ctx, { providers: ["wb"], failureThreshold: 1, circuitCooldownMs: 60000, preemptiveSwitch: true }, internals);
-  // 直接写一条已过期的熔断记录
+  await mod.apply(ctx, { providers: ["wb"], failureThreshold: 2, circuitCooldownMs: 60000 }, internals);
+  // 直接写一条已过期的熔断记录（wb/cn:b）
   fs.mkdirSync(path.join(process.env.DSH_HOME, "model-failover"), { recursive: true });
   fs.writeFileSync(path.join(process.env.DSH_HOME, "model-failover", "state.json"), JSON.stringify({
     providers: ["wb"],
-    circuits: { "wb/cn:a": { failures: 1, firstAt: Date.now() - 120000, lastAt: Date.now() - 120000, until: Date.now() - 60000, code: "RATE_LIMIT" } },
+    circuits: { "wb/cn:b": { failures: 2, firstAt: Date.now() - 120000, lastAt: Date.now() - 120000, until: Date.now() - 60000, code: "RATE_LIMIT" } },
   }));
   mod.resetStateCacheForTest();
-  const reqHook = ctx._hooks.get("agent/request");
-  const resolved = await reqHook({ agent: session.agent, turn: 1, step: 1 }, async () => ({ provider: "wb", model: "cn:a" }));
-  assert.deepEqual(resolved, { provider: "wb", model: "cn:a" }, "冷却过期后不应改道");
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a"] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.attempts, [
+    { provider: "wb", model: "cn:a" },
+    { provider: "wb", model: "cn:b" },
+  ]);
 });
 
 test("平台级熔断: 同供应商多个模型熔断", async () => {
   const { ctx, internals } = fakeCtxWithWeb({ catalog: { groups: GROUPS } });
-  const session = freshSession();
+  const agent = freshAgent({ provider: "wb", model: "cn:a" });
   await mod.apply(ctx, { providers: ["wb"], failureThreshold: 1, providerThreshold: 2, circuitCooldownMs: 60000 }, internals);
-  await failOnce(ctx, session, "wb", "cn:a", { step: 1 });
-  await failOnce(ctx, session, "wb", "cn:b", { step: 2 });
+  const r = await runStep(ctx, { agent, failModels: ["wb/cn:a", "wb/cn:b"] });
+  assert.equal(r.ok, false);
+  assert.equal(r.attempts.length, 2);
   const { json } = await callRoute(ctx, "/api/model-failover/status");
   assert.ok(json.circuits["wb/cn:a"] && json.circuits["wb/cn:b"], "两个模型都应熔断");
 });
@@ -494,4 +621,3 @@ test("llm/stream: 必须同步返回 AsyncIterable（否则上游 yield* next() 
   assert.equal(chunks.length, 1);
   assert.equal(chunks[0].type, "finish");
 });
-
