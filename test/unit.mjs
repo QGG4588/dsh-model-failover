@@ -55,6 +55,7 @@ test("buildPool: 空目录/空列表 → 空池", () => {
 
 test("isRetryable: 只认机器可路由 code", () => {
   assert.equal(isRetryable("RATE_LIMIT"), true);
+  assert.equal(isRetryable("AUTH"), true); // 401/403：供应商密钥/权限失效，切其它供应商可恢复
   assert.equal(isRetryable("QUOTA"), true);
   assert.equal(isRetryable("SERVER"), true);
   assert.equal(isRetryable("TIMEOUT"), true);
@@ -149,6 +150,23 @@ test("接线: 单供应商失败 → 池内轮询直到成功", async () => {
     session,
     initialRoute: { provider: "wb", model: "cn:a" },
     failModels: ["wb/cn:a"], // 只有 a 挂，b 成功
+  });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.attempts, [
+    { provider: "wb", model: "cn:a" },
+    { provider: "wb", model: "cn:b" },
+  ]);
+});
+
+test("接线: AUTH(401/403) 触发跨供应商故障转移", async () => {
+  const { ctx, internals } = fakeCtx({ catalog: { groups: GROUPS } });
+  const session = freshSession();
+  await mod.apply(ctx, { providers: ["wb", "agnes"] }, internals);
+  const r = await runStep(ctx, {
+    session,
+    initialRoute: { provider: "wb", model: "cn:a" },
+    failModels: ["wb/cn:a"],
+    failCode: "AUTH",
   });
   assert.equal(r.ok, true);
   assert.deepEqual(r.attempts, [

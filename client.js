@@ -113,6 +113,13 @@ window.__ModuleLoader__.load({
 
       if (!open) return h('div', { className: 'mf_root' }, h('style', null, CSS), button);
 
+      // 池内模型状态（必须在 rows 之前声明：rows 的 map 回调会立即读取这些常量）
+      const circuits = (status && status.circuits) || {};
+      const success = (status && status.success) || {};
+      const nowTs = (status && status.now) || Date.now();
+      const pool = (status && status.pool) || [];
+      const policy = (status && status.circuitPolicy) || {};
+
       const rows = catalog.map((p) => {
         const isExpanded = expanded.includes(p.id);
         const children = [
@@ -164,12 +171,6 @@ window.__ModuleLoader__.load({
         return t + '  ' + (e.from || '?') + ' [' + (e.code || '?') + '] → ' + (e.to || '(池尽)');
       }).join('\n');
 
-      // 池内模型状态（只有展开的供应商才渲染，避免面板被撑乱）
-      const circuits = (status && status.circuits) || {};
-      const success = (status && status.success) || {};
-      const nowTs = (status && status.now) || Date.now();
-      const pool = (status && status.pool) || [];
-      const policy = (status && status.circuitPolicy) || {};
       const policyLine = policy.failureThreshold
         ? '熔断：' + policy.failureThreshold + ' 次/' + Math.round((policy.burstWindowMs || 0) / 1000) + 's → 冷却 ' + Math.round((policy.circuitCooldownMs || 0) / 1000) + 's'
         : '';

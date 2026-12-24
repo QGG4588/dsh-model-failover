@@ -10,7 +10,7 @@ DSH 官方模型选择是「一次选定、失败就报错」。官方 `dsh-llm-
 本插件在**供应商之间**做故障转移：
 
 - **池 = 所选供应商下的全部模型**：只选一个供应商 → 该供应商内所有模型轮询；选多个 → 按顺序跨供应商池轮询。
-- **失败即切**：`RATE_LIMIT` / `QUOTA` / `TIMEOUT` / `SERVER` / `TRANSPORT` / `EMPTY_RESPONSE` 等
+- **失败即切**：`RATE_LIMIT` / `AUTH` / `QUOTA` / `TIMEOUT` / `SERVER` / `TRANSPORT` / `EMPTY_RESPONSE` 等
   可配置的机器可路由 code 触发；每个候选模型只试一次，绝不重复试同一个。
 - **池尽即还原**：整个池都失败时交还原错误，不掩盖真实故障。
 - **运行时可控**：`model_failover` 工具随时 `status / set / clear / enable / disable`，不用改配置重启。
@@ -50,7 +50,10 @@ dsh-model-failover/
       config: {}
 ```
 
-重启 DSH 生效。
+重启 DSH 生效（带 HMR 的桌面 profile 会立即热加载）。
+
+> ⚠️ 装好插件后**必须配置供应商池**才生效：点输入框右下角「⇄ 故障转移」勾选供应商保存，
+> 或调用 `model_failover set providers=[...]`。池为空时插件不干预任何请求。
 
 ## 配置（cordis.patch.yml 行 config，全部有默认值）
 
@@ -58,7 +61,7 @@ dsh-model-failover/
 |---|---|---|
 | `enabled` | `true` | 总开关 |
 | `providers` | `[]` | 默认供应商池（按顺序）；空 = 用 `model_failover set` 运行时设置 |
-| `retryableCodes` | `RATE_LIMIT, QUOTA, ACCOUNT_QUOTA, SERVER, TIMEOUT, TRANSPORT, EMPTY_RESPONSE, NO_ADAPTER` | 触发转移的失败码 |
+| `retryableCodes` | `RATE_LIMIT, AUTH, QUOTA, ACCOUNT_QUOTA, SERVER, TIMEOUT, TRANSPORT, EMPTY_RESPONSE, NO_ADAPTER` | 触发转移的失败码（`AUTH` = 上游 HTTP 401/403，如密钥失效/无权限） |
 | `sticky` | `false` | 转移后粘滞该会话直到 `clear`；false = 仅当次故障内转移 |
 | `maxFailoverAttempts` | `0` | 单次故障最多转移几个候选（0 = 整个池子） |
 

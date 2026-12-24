@@ -29,6 +29,7 @@ export const name = "dsh-model-failover";
 // ---------------------------------------------------------------------------
 const DEFAULT_RETRYABLE_CODES = Object.freeze([
   "RATE_LIMIT",      // 限流
+  "AUTH",            // 认证/权限失败（HTTP 401/403；供应商密钥失效时切到其它供应商）
   "QUOTA",           // 配额/余额耗尽
   "ACCOUNT_QUOTA",   // 账号级配额耗尽
   "SERVER",          // 5xx 服务端错误
